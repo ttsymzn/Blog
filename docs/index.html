@@ -54,6 +54,7 @@
       --muted: #6b6b6b;
       --line: #e3e1dc;
       --accent: #2f6f8f;
+      --mark: #fde68a;
       --radius: 12px;
     }
     @media (prefers-color-scheme: dark) {
@@ -64,6 +65,7 @@
         --muted: #a3a09b;
         --line: #34363a;
         --accent: #7fb8d6;
+        --mark: #6b5a1e;
       }
     }
     * { box-sizing: border-box; }
@@ -226,6 +228,33 @@
     .site-links { display: flex; flex-direction: column; align-items: flex-end; gap: 0; }
     @media (max-width: 560px) { .site-links { align-items: flex-start; } }
 
+    /* 記事検索 */
+    .search { margin: 0 0 24px; }
+    .search input {
+      width: 100%;
+      padding: 10px 14px;
+      font: inherit;
+      font-size: 1rem;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    .search input:focus { outline: none; border-color: var(--accent); }
+    .search-note { margin: -4px 0 12px; color: var(--muted); font-size: .85rem; }
+    .results { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+    .result {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+    }
+    .result h3 { margin: 0; font-size: 1.05rem; line-height: 1.5; }
+    .result p { margin: 4px 0 0; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+    mark { background: var(--mark); color: inherit; border-radius: 2px; }
+
     .status { text-align: center; color: var(--muted); padding: 48px 0; }
     [hidden] { display: none !important; }
   </style>
@@ -245,10 +274,21 @@
 
     <p id="status" class="status">読み込み中…</p>
 
+    <form id="search" class="search" role="search" hidden>
+      <input id="search-input" type="search" placeholder="記事を検索（タイトル・本文）" aria-label="記事を検索" autocomplete="off" enterkeyhint="search">
+    </form>
+
     <div id="list-view" class="list-view" hidden>
       <section>
-        <h2 class="heading">最新の記事</h2>
-        <div id="latest" class="cards"></div>
+        <div id="latest-section">
+          <h2 class="heading">最新の記事</h2>
+          <div id="latest" class="cards"></div>
+        </div>
+        <div id="results-section" hidden>
+          <h2 id="results-heading" class="heading"></h2>
+          <p id="results-note" class="search-note" hidden></p>
+          <ul id="results" class="results"></ul>
+        </div>
       </section>
       <aside class="archive-col">
         <h2 class="heading">過去の記事</h2>
@@ -457,6 +497,192 @@
         });
       }
 
+      // ---- 記事検索 ----
+      // 一覧の要約フィードにはタイトルと冒頭しかないので、検索を使い始めたときに
+      // 全記事の本文を読み込んで、本文も検索できるようにする
+      var FULL_PAGE_SIZE = 50;
+      var SNIPPET_LENGTH = 120;
+      var bodiesState = 'idle'; // idle → loading → done / failed
+      var searchTimer = null;
+
+      // 全角・半角や大文字・小文字の違いを無視して比べる
+      function norm(s) { return s.normalize('NFKC').toLowerCase(); }
+
+      function queryTerms(q) { return norm(q).split(/\s+/).filter(Boolean); }
+
+      // 正規化した文字列と、その各文字が元の文字列の何文字目かの対応を作る
+      function normMap(text) {
+        var s = '';
+        var map = [];
+        for (var i = 0; i < text.length; i++) {
+          var code = text.codePointAt(i);
+          var ch = String.fromCodePoint(code);
+          var n = norm(ch);
+          for (var j = 0; j < n.length; j++) map.push(i);
+          s += n;
+          if (code > 0xffff) i++;
+        }
+        map.push(text.length);
+        return { s: s, map: map };
+      }
+
+      function haystack(p) {
+        if (p.searchLines !== p.lines) {
+          p.searchLines = p.lines;
+          p.searchText = norm(p.title + '\n' + p.lines.join('\n'));
+        }
+        return p.searchText;
+      }
+
+      // 検索語に一致した部分を <mark> で囲んだ要素を作る
+      function highlight(text, terms) {
+        var nm = normMap(text);
+        var ranges = [];
+        terms.forEach(function (t) {
+          var from = 0;
+          var idx;
+          while ((idx = nm.s.indexOf(t, from)) !== -1) {
+            ranges.push([nm.map[idx], nm.map[idx + t.length]]);
+            from = idx + t.length;
+          }
+        });
+        ranges.sort(function (a, b) { return a[0] - b[0]; });
+        var frag = document.createDocumentFragment();
+        var pos = 0;
+        ranges.forEach(function (r) {
+          if (r[1] <= pos) return;
+          var start = Math.max(r[0], pos);
+          if (start > pos) frag.appendChild(document.createTextNode(text.slice(pos, start)));
+          frag.appendChild(el('mark', { textContent: text.slice(start, r[1]) }));
+          pos = r[1];
+        });
+        if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+        return frag;
+      }
+
+      // 本文中で最初に検索語が出てくる行を、その前後だけ切り出して返す
+      function snippet(p, terms) {
+        for (var i = 0; i < p.lines.length; i++) {
+          var line = p.lines[i];
+          var nm = normMap(line);
+          var hit = -1;
+          terms.some(function (t) { hit = nm.s.indexOf(t); return hit !== -1; });
+          if (hit === -1) continue;
+          if (line.length <= SNIPPET_LENGTH) return line;
+          var start = Math.max(0, nm.map[hit] - 30);
+          var end = Math.min(line.length, start + SNIPPET_LENGTH);
+          return (start > 0 ? '…' : '') + line.slice(start, end) + (end < line.length ? '…' : '');
+        }
+        var head = p.lines.join(' ');
+        return head.length > SNIPPET_LENGTH ? head.slice(0, SNIPPET_LENGTH) + '…' : head;
+      }
+
+      function loadAllBodies() {
+        if (bodiesState !== 'idle') return;
+        bodiesState = 'loading';
+        renderResults();
+        (function next(startIndex) {
+          jsonp('/feeds/posts/default', '&start-index=' + startIndex + '&max-results=' + FULL_PAGE_SIZE).then(function (data) {
+            var entries = data.feed.entry || [];
+            entries.forEach(function (entry) {
+              var p = byId[entry.id.$t.split('post-').pop()];
+              if (p) setBody(p, entry);
+            });
+            if (entries.length < FULL_PAGE_SIZE) {
+              bodiesState = 'done';
+              renderResults();
+            } else {
+              renderResults();
+              next(startIndex + FULL_PAGE_SIZE);
+            }
+          }).catch(function () {
+            bodiesState = 'failed';
+            renderResults();
+          });
+        })(1);
+      }
+
+      function renderResults() {
+        var q = $('search-input').value;
+        var terms = queryTerms(q);
+        var searching = terms.length > 0;
+        $('latest-section').hidden = searching;
+        $('results-section').hidden = !searching;
+        if (!searching) {
+          updateMoreLinks();
+          return;
+        }
+
+        var hits = posts.filter(function (p) {
+          var text = haystack(p);
+          return terms.every(function (t) { return text.indexOf(t) !== -1; });
+        });
+
+        $('results-heading').textContent = '「' + q.trim() + '」の検索結果（' + hits.length + '件）';
+        var note = $('results-note');
+        note.hidden = bodiesState === 'done';
+        if (bodiesState === 'loading' || bodiesState === 'idle') {
+          note.textContent = '本文を読み込み中です。検索結果が増えることがあります…';
+        } else if (bodiesState === 'failed') {
+          note.textContent = '本文を読み込めなかったため、タイトルと記事の冒頭だけを検索しています。';
+        }
+
+        var list = $('results');
+        list.textContent = '';
+        if (!hits.length) {
+          list.appendChild(el('li', { className: 'date', textContent: '該当する記事が見つかりませんでした。' }));
+          return;
+        }
+        hits.forEach(function (p) {
+          var title = el('a', { href: '#post-' + p.id });
+          title.appendChild(highlight(p.title, terms));
+          var text = el('p');
+          text.appendChild(highlight(snippet(p, terms), terms));
+          list.appendChild(el('li', { className: 'result' }, [
+            el('div', { className: 'date', textContent: formatDate(p.jst) }),
+            el('h3', {}, [title]),
+            text
+          ]));
+        });
+      }
+
+      // 検索語を URL（?q=…）にも残して、再読み込みや共有をしても同じ検索結果が出るようにする
+      function saveQueryToUrl(q) {
+        var search = q.trim() ? '?q=' + encodeURIComponent(q.trim()) : '';
+        history.replaceState(history.state, '', location.pathname + search + location.hash);
+      }
+
+      function onSearchInput() {
+        var q = $('search-input').value;
+        if (queryTerms(q).length) loadAllBodies();
+        saveQueryToUrl(q);
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(renderResults, 150);
+      }
+
+      $('search-input').addEventListener('input', onSearchInput);
+      $('search-input').addEventListener('focus', loadAllBodies);
+      $('search-input').addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && $('search-input').value) {
+          e.stopPropagation();
+          $('search-input').value = '';
+          onSearchInput();
+        }
+      });
+      $('search').addEventListener('submit', function (e) {
+        e.preventDefault();
+        clearTimeout(searchTimer);
+        renderResults();
+        // スマホではキーボードを閉じて結果を見やすくする
+        $('search-input').blur();
+      });
+      // サイト名を押したら検索をやめてトップに戻る
+      document.querySelector('.site-title a').addEventListener('click', function () {
+        if (!$('search-input').value) return;
+        $('search-input').value = '';
+        onSearchInput();
+      });
+
       function showPost(p) {
         $('post-date').textContent = formatDate(p.jst);
         $('post-title').textContent = p.title;
@@ -476,6 +702,7 @@
           });
         }
         document.title = p.title + '｜蘇南高校 校長ブログ';
+        $('search').hidden = true;
         $('list-view').hidden = true;
         $('post-view').hidden = false;
         window.scrollTo(0, 0);
@@ -484,8 +711,9 @@
       function showList() {
         document.title = SITE_TITLE;
         $('post-view').hidden = true;
+        $('search').hidden = false;
         $('list-view').hidden = false;
-        updateMoreLinks();
+        renderResults();
         window.scrollTo(0, listScrollY);
       }
 
@@ -595,6 +823,11 @@
           return;
         }
         renderList();
+        var q = new URLSearchParams(location.search).get('q');
+        if (q) {
+          $('search-input').value = q;
+          loadAllBodies();
+        }
         route();
       }).catch(function () {
         var status = $('status');
